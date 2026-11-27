@@ -233,7 +233,11 @@ function findMatches(data: Uint8Array, u32: Uint32Array, bestLen: Int32Array, be
       const dist = i - c;
       // quick reject on first 3 bytes already implied by hash; check 4th byte fast
       const l = matchLen(c, i, 258);
-      if (l > best && l >= 3) { best = l; bestD = dist; if (l >= GOOD_LEN) chain = Math.min(chain, 32); if (l >= 258) break; }
+      // Once a good match is found, only a few more candidates can beat it:
+      // cutting the chain here (zopfli-style) is what keeps the encoder
+      // inside the wall budget; the parse loses almost nothing (practice:
+      // +272 bytes over 8 instances) because long matches dominate.
+      if (l > best && l >= 3) { best = l; bestD = dist; if (l >= GOOD_LEN) chain = Math.min(chain, 4); if (l >= 258) break; }
       if (dist <= 2048 && l > bestC && l >= 3) { bestC = l; bestDC = dist; }
       c = prev[c];
     }

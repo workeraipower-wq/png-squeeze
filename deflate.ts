@@ -179,19 +179,32 @@ function canonicalCodes(lengths: Uint8Array): Uint32Array {
 // the work is O(n) either way, so the wall budget is spent where the gain
 // per byte is highest. Both are pure functions of the input (deterministic).
 export interface DeflateOpts { maxChain: number; parses: number }
-export const DEFLATE_FULL: DeflateOpts = { maxChain: 32, parses: 2 };
+export const DEFLATE_FULL: DeflateOpts = { maxChain: 32, parses: 3 };
 export const DEFLATE_CHEAP: DeflateOpts = { maxChain: 32, parses: 1 };
 
 const HASH_BITS = 15;
 const HASH_SIZE = 1 << HASH_BITS;
+const HASH3_BITS = 14;
+const HASH3_SIZE = 1 << HASH3_BITS;
 const GOOD_LEN = 32;
 
-// For each position, the best match (len, dist) overall and best with dist <= 2048.
+// For each position, the best match (len, dist) overall, best with dist <= 2048,
+// and best with dist <= 256 (a very close match can beat a longer far one:
+// distance codes are much cheaper close in, so the DP needs the tradeoff
+// visible as separate candidates, not just the single longest match).
 // Fills bestLen/bestDist (Int32Array) for positions 0..n-1 (len 0 = no match).
-function findMatches(data: Uint8Array, u32: Uint32Array, bestLen: Int32Array, bestDist: Int32Array, bestLenClose: Int32Array, bestDistClose: Int32Array, maxChain: number): void {
+function findMatches(data: Uint8Array, u32: Uint32Array, bestLen: Int32Array, bestDist: Int32Array, bestLenClose: Int32Array, bestDistClose: Int32Array, bestLenNear: Int32Array, bestDistNear: Int32Array, maxChain: number): void {
   const n = data.length;
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(n).fill(-1);
+  // Separate 3-byte hash table. v6 put 3-byte sequences into the SAME table
+  // as the 5-byte hash, so the 32-chain budget was spent on 3-byte-only
+  // collisions before reaching the long matches, and it scored worse. Here
+  // the 3-byte table is independent and is consulted ONLY when the 5-byte
+  // search found no match of length >= 5, so it can never displace or clog
+  // a long match; it only fills positions that would otherwise be literals.
+  const head3 = new Int32Array(HASH3_SIZE).fill(-1);
+  const prev3 = new Int32Array(n).fill(-1);
   const maxDist = 32768;
   // A 5-byte hash keeps chains short (fewer false candidates). Short
   // length-3/4 matches exist, but on the filtered data that wins here the
@@ -201,6 +214,10 @@ function findMatches(data: Uint8Array, u32: Uint32Array, bestLen: Int32Array, be
   const hashAt = (p: number): number => {
     const v = (data[p] << 24) ^ (data[p + 1] << 16) ^ (data[p + 2] << 8) ^ data[p + 3] ^ (data[p + 4] * 0x9e37);
     return (Math.imul(v, 2654435761) >>> 17) & (HASH_SIZE - 1);
+  };
+  const hash3At = (p: number): number => {
+    const v = (data[p] << 16) ^ (data[p + 1] << 8) ^ data[p + 2];
+    return (Math.imul(v, 2654435761) >>> (32 - HASH3_BITS)) & (HASH3_SIZE - 1);
   };
   // match length between positions a and b, capped; word-at-a-time via u32 view
   // (u32 is a Uint32Array over the same bytes, little-endian).
@@ -225,7 +242,14 @@ function findMatches(data: Uint8Array, u32: Uint32Array, bestLen: Int32Array, be
     let cand = head[h];
     prev[i] = cand;
     head[h] = i;
-    let best = 0, bestD = 0, bestC = 0, bestDC = 0;
+    // Always insert into the 3-byte table (cheap O(1)); it is only read
+    // when the 5-byte search comes up short (below).
+    if (i + 2 < n) {
+      const h3 = hash3At(i);
+      prev3[i] = head3[h3];
+      head3[h3] = i;
+    }
+    let best = 0, bestD = 0, bestC = 0, bestDC = 0, bestN = 0, bestDN = 0;
     let chain = maxChain;
     const limit = i - maxDist;
     let c = cand;
@@ -239,17 +263,39 @@ function findMatches(data: Uint8Array, u32: Uint32Array, bestLen: Int32Array, be
       // +272 bytes over 8 instances) because long matches dominate.
       if (l > best && l >= 3) { best = l; bestD = dist; if (l >= GOOD_LEN) chain = Math.min(chain, 4); if (l >= 258) break; }
       if (dist <= 2048 && l > bestC && l >= 3) { bestC = l; bestDC = dist; }
+      if (dist <= 256 && l > bestN && l >= 3) { bestN = l; bestDN = dist; }
       c = prev[c];
+    }
+    // Short-match fallback: only when the 5-byte search found nothing of
+    // length >= 5. Walk a few 3-byte-chain candidates (most recent first,
+    // so the closest match wins ties) and take the best len-3/4 match. The
+    // DP's cost model still decides match-vs-literals, so a short match is
+    // only used when it actually saves bits.
+    if (best < 5 && i + 2 < n) {
+      let c3 = head3[hash3At(i)];
+      // head3[i] is i itself (inserted above); start from its predecessor.
+      c3 = prev3[i];
+      let chain3 = 8;
+      const limit3 = i - maxDist;
+      while (c3 >= 0 && c3 > limit3 && chain3-- > 0) {
+        const dist = i - c3;
+        const l = matchLen(c3, i, 258);
+        if (l >= 3 && (l > best || (l === best && dist < bestD))) { best = l; bestD = dist; }
+        if (dist <= 2048 && l >= 3 && (l > bestC || (l === bestC && dist < bestDC))) { bestC = l; bestDC = dist; }
+        if (dist <= 256 && l >= 3 && (l > bestN || (l === bestN && dist < bestDN))) { bestN = l; bestDN = dist; }
+        c3 = prev3[c3];
+      }
     }
     bestLen[i] = best; bestDist[i] = bestD;
     bestLenClose[i] = bestC; bestDistClose[i] = bestDC;
+    bestLenNear[i] = bestN; bestDistNear[i] = bestDN;
   }
 }
 
 // ---- optimal parse --------------------------------------------------------
 // One DP pass over a block. litCost[0..285] and distCost[0..29] are bit costs
 // (x16 fixed point to stay in integers). Returns token arrays.
-function optimalParse(data: Uint8Array, bestLen: Int32Array, bestDist: Int32Array, bestLenClose: Int32Array, bestDistClose: Int32Array, litCost: Int32Array, distCost: Int32Array): { isMatch: Uint8Array; tokLen: Int32Array; tokDist: Int32Array; count: number } {
+function optimalParse(data: Uint8Array, bestLen: Int32Array, bestDist: Int32Array, bestLenClose: Int32Array, bestDistClose: Int32Array, bestLenNear: Int32Array, bestDistNear: Int32Array, litCost: Int32Array, distCost: Int32Array): { isMatch: Uint8Array; tokLen: Int32Array; tokDist: Int32Array; count: number } {
   const n = data.length;
   const INF = 1 << 30;
   const cost = new Int32Array(n + 1).fill(INF);
@@ -262,10 +308,10 @@ function optimalParse(data: Uint8Array, bestLen: Int32Array, bestDist: Int32Arra
     // literal
     const lc = ci + litCost[data[i]];
     if (lc < cost[i + 1]) { cost[i + 1] = lc; choiceLen[i + 1] = 0; }
-    // matches: overall best and close best
-    for (let m = 0; m < 2; m++) {
-      const bl = m === 0 ? bestLen[i] : bestLenClose[i];
-      const bd = m === 0 ? bestDist[i] : bestDistClose[i];
+    // matches: overall best, close best (<=2048), near best (<=256)
+    for (let m = 0; m < 3; m++) {
+      const bl = m === 0 ? bestLen[i] : m === 1 ? bestLenClose[i] : bestLenNear[i];
+      const bd = m === 0 ? bestDist[i] : m === 1 ? bestDistClose[i] : bestDistNear[i];
       if (bl < 3 || bd === 0) continue;
       const dc = distCost[distCodeOf(bd)];
       const dextra = DIST_EXTRA[distCodeOf(bd)] * 16;
@@ -332,7 +378,9 @@ function encodeBlock(data: Uint8Array, isLast: boolean, w: BitWriter, opts: Defl
   const bestDist = new Int32Array(n);
   const bestLenClose = new Int32Array(n);
   const bestDistClose = new Int32Array(n);
-  findMatches(buf, u32, bestLen, bestDist, bestLenClose, bestDistClose, opts.maxChain);
+  const bestLenNear = new Int32Array(n);
+  const bestDistNear = new Int32Array(n);
+  findMatches(buf, u32, bestLen, bestDist, bestLenClose, bestDistClose, bestLenNear, bestDistNear, opts.maxChain);
 
   // Iteration 1: fixed-Huffman costs (x16).
   const litCost = new Int32Array(286);
@@ -344,7 +392,7 @@ function encodeBlock(data: Uint8Array, isLast: boolean, w: BitWriter, opts: Defl
   };
   let lc = toCost(FIXED_LIT_LEN);
   let dc = toCost(FIXED_DIST_LEN);
-  let tokens = optimalParse(buf, bestLen, bestDist, bestLenClose, bestDistClose, lc, dc);
+  let tokens = optimalParse(buf, bestLen, bestDist, bestLenClose, bestDistClose, bestLenNear, bestDistNear, lc, dc);
   // Rebuild Huffman from the parse, re-parse with real costs (opts.parses - 1
   // further rounds; parses == 1 keeps the fixed-cost parse).
   for (let iter = 0; iter < opts.parses - 1; iter++) {
@@ -362,7 +410,7 @@ function encodeBlock(data: Uint8Array, isLast: boolean, w: BitWriter, opts: Defl
     const distLens = buildLengths(distFreq, 15);
     lc = toCost(litLens);
     dc = toCost(distLens);
-    tokens = optimalParse(buf, bestLen, bestDist, bestLenClose, bestDistClose, lc, dc);
+    tokens = optimalParse(buf, bestLen, bestDist, bestLenClose, bestDistClose, bestLenNear, bestDistNear, lc, dc);
   }
   // Final tables from the last parse.
   const litFreq = new Uint32Array(286);

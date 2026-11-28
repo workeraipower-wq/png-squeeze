@@ -514,7 +514,7 @@ function encodeBlock(data: Uint8Array, isLast: boolean, w: BitWriter, opts: Defl
 
 // Exported for profiling / testing (not part of the entry's public surface).
 export { findMatches, optimalParse };
-const BLOCK_SIZE = 131072;
+const BLOCK_SIZE = 262144;
 
 export function deflateOptimal(data: Uint8Array): Uint8Array {
   return deflateOptimalBlocks(data, BLOCK_SIZE, DEFLATE_FULL);
